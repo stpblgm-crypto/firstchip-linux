@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Destructively verify the addressable capacity of one USB disk on Linux."""
+"""Verify a USB disk or an explicit byte range on Linux."""
 import argparse
 import array
 import fcntl
@@ -58,11 +58,12 @@ def select_disk(port, usb_id, device, expected_bytes):
         if text_at(usb / "devnum") != generation or text_at(disk / "dev") != device_number:
             raise OSError("USB device changed during verification")
 
-    return device_number, confirm
+    return device_number, sector, confirm
 
 
-def open_disk(device, device_number, expected_bytes):
-    flags = os.O_RDWR | os.O_EXCL | os.O_DIRECT | os.O_CLOEXEC | os.O_NOFOLLOW
+def open_disk(device, device_number, expected_bytes, write=True):
+    access = os.O_RDWR if write else os.O_RDONLY
+    flags = access | os.O_EXCL | os.O_DIRECT | os.O_CLOEXEC | os.O_NOFOLLOW
     fd = os.open(device, flags)
     try:
         info = os.fstat(fd)
@@ -79,13 +80,14 @@ def open_disk(device, device_number, expected_bytes):
         raise
 
 
-def io_pass(fd, size, seed, confirm, write):
+def io_pass(fd, size, seed, confirm, write, *, start=0):
     phase = "write" if write else "read"
     next_report = max(CHUNK_BYTES, size // 10)
     with mmap.mmap(-1, CHUNK_BYTES) as window:
-        for offset in range(0, size, CHUNK_BYTES):
+        for progress in range(0, size, CHUNK_BYTES):
             confirm()
-            length = min(CHUNK_BYTES, size - offset)
+            offset = start + progress
+            length = min(CHUNK_BYTES, size - progress)
             expected = hashlib.shake_256(seed + offset.to_bytes(8, "little")).digest(length)
             with memoryview(window)[:length] as chunk:
                 if write:
@@ -99,8 +101,8 @@ def io_pass(fd, size, seed, confirm, write):
                     difference = next(i for i, (actual, wanted) in enumerate(zip(chunk, expected))
                                       if actual != wanted)
                     raise OSError(f"Readback differs at byte {offset + difference}")
-            if offset + length >= next_report or offset + length == size:
-                print(f"{phase} {offset + length}/{size} bytes", file=sys.stderr, flush=True)
+            if progress + length >= next_report or progress + length == size:
+                print(f"{phase} {progress + length}/{size} bytes", file=sys.stderr, flush=True)
                 next_report += max(CHUNK_BYTES, size // 10)
     if write:
         os.fsync(fd)
@@ -114,25 +116,46 @@ def main():
     parser.add_argument("--usb-id", required=True, help="live VID:PID")
     parser.add_argument("--device", type=Path, required=True, help="whole USB disk path")
     parser.add_argument("--bytes", type=int, required=True, help="expected live capacity in bytes")
-    parser.add_argument("--erase-all", action="store_true", required=True,
-                        help="authorize overwrite of every addressable byte")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--erase-all", action="store_true", help="overwrite and verify the whole disk")
+    mode.add_argument("--erase-range", type=int, nargs=2, metavar=("START", "LENGTH"),
+                      help="overwrite and verify only this range in bytes")
+    mode.add_argument("--read-only", action="store_true", help="verify a previously written pattern")
+    parser.add_argument("--range", type=int, nargs=2, metavar=("START", "LENGTH"),
+                        help="read-only range in bytes")
+    parser.add_argument("--seed", help="32 hexadecimal digits for a reproducible test pattern")
     args = parser.parse_args()
     if args.bytes <= 0 or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", args.usb_id.lower()):
         parser.error("Provide a positive capacity and the exact USB VID:PID")
+    if args.range and not args.read_only:
+        parser.error("--range is only valid with --read-only")
+    if args.seed is not None and not re.fullmatch(r"[0-9a-fA-F]{32}", args.seed):
+        parser.error("Provide a 16-byte seed as 32 hexadecimal digits")
+    if args.read_only and args.seed is None:
+        parser.error("--read-only requires the seed from the write pass")
+    start, size = args.erase_range or args.range or (0, args.bytes)
+    if start < 0 or size <= 0 or start + size > args.bytes:
+        parser.error("The requested range must fit inside the expected disk capacity")
+    seed = bytes.fromhex(args.seed) if args.seed is not None else os.urandom(16)
     try:
-        device_number, confirm = select_disk(args.port, args.usb_id.lower(), args.device, args.bytes)
-        fd = open_disk(args.device, device_number, args.bytes)
+        device_number, sector, confirm = select_disk(args.port, args.usb_id.lower(), args.device, args.bytes)
+        if start % sector or size % sector:
+            raise ValueError(f"The range must align to {sector}-byte logical blocks")
+        fd = open_disk(args.device, device_number, args.bytes, write=not args.read_only)
+        print(f"seed {seed.hex()}, start {start}, length {size}", file=sys.stderr, flush=True)
         try:
-            seed = os.urandom(16)
-            written = io_pass(fd, args.bytes, seed, confirm, write=True)
-            verified = io_pass(fd, args.bytes, seed, confirm, write=False)
+            written = 0
+            if not args.read_only:
+                written = io_pass(fd, size, seed, confirm, write=True, start=start)
+            verified = io_pass(fd, size, seed, confirm, write=False, start=start)
         finally:
             os.close(fd)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
     print(json.dumps({"device": str(args.device), "written_bytes": written,
-                      "verified_bytes": verified, "result": "pass"}, indent=2))
+                      "verified_bytes": verified, "result": "pass",
+                      "start_byte": start, "seed": seed.hex()}, indent=2))
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()

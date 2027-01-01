@@ -137,3 +137,23 @@ The successful capture shows these operations in order.
 The probe and trace analyzer cover read-only Linux operations. A native
 factory writer still needs the configuration generated for the device
 and a reproducible mapping-table construction step.
+
+## Verify an explicit range
+
+To test a smaller usable area, pass a sector-aligned byte offset and length
+with `--erase-range START LENGTH`. The `--bytes` argument still checks the
+capacity of the entire live disk. After a USB reset, pass the same range and
+the seed printed by the write pass to verify that the pattern persisted.
+
+```sh
+sudo python3 verify-volume.py --port "$port" --usb-id "$vid_pid" \
+  --device "$disk" --bytes "$capacity_bytes" --erase-range "$start" "$length"
+sudo python3 verify-volume.py --port "$port" --usb-id "$vid_pid" \
+  --device "$disk" --bytes "$capacity_bytes" --read-only \
+  --range "$start" "$length" --seed "$test_seed"
+```
+
+On the B47R device above, full-disk write and readback first differed at
+byte 10051756041. The 9 GiB range starting at byte 1048576 passed write and
+readback, followed by a second successful full read of that range after
+a USB reset. A FAT32 partition was created for that tested range.
