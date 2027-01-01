@@ -53,6 +53,21 @@ into RAM. It reads the first byte at column 16384 of pages 0 and 1 in the first
 classify bad blocks. This command does not erase NAND, run the factory scan,
 write translation tables or initialize the drive.
 
+## Read the B47R RAM geometry
+
+Use the same two modules to verify the geometry returned by the controller.
+
+```sh
+sudo python3 firstchip-probe.py --port 3-2 \
+  --nand-module path/to/extmp_readid.bin \
+  --b47r-ram-profile path/to/extmp_b47r.bin
+```
+
+This reads the physical parameters at controller RAM address `0x3B20`.
+The tested B47R returned a page size of 18352 bytes, 2224 candidate blocks
+and 2112 valid pages per block. These values describe physical NAND geometry.
+The usable disk capacity requires a working translation table.
+
 ## Verify usable capacity after recovery
 
 `verify-volume.py` **overwrites every addressable byte** on the selected USB
@@ -94,3 +109,9 @@ In an observed FirstChip MpTools 2022-06-01 B47R session the software loaded
 `A8` scan request. That request used flags `054c`, one block and 704 pages
 with no USB data phase. The B47R profile alone does not specify the contents
 of the RAM uploads or how the production tool builds the final NAND tables.
+
+With MpTools 2024-02-21 in Clear + Factory Scan mode, the same controller
+also completed USB transfers for 820 `A7` writes. The capture then shows
+`A6` reads and `A5`/`B1` exchanges. MpTools reported error 6 and the
+device still exposed zero addressable bytes before the next attempt.
+This capture does not establish a successful table installation.

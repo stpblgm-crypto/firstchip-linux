@@ -379,7 +379,26 @@ def b47r_spare_survey(libusb, handle, endpoints):
     return result
 
 
-def read_b47r_spare(libusb, handle, endpoints, nand, module):
+def b47r_ram_geometry(libusb, handle, endpoints):
+    query = "f1 3b 20 00 00 00 40 00 00 00 00 00 00 00 00 b1"
+    reply = bot_read(libusb, handle, endpoints, 11, query, 64)
+    data = bytes.fromhex(reply["data_hex"])
+    result = {"csw": reply["csw"], "transferred_bytes": len(data)}
+    if reply["csw"]["status"] == 0 and len(data) == 64:
+        result["fields"] = b47r_geometry_fields(data)
+    return result
+
+
+def b47r_geometry_fields(data):
+    page_bytes = int.from_bytes(data[2:4], "big")
+    candidate_blocks = int.from_bytes(data[8:10], "big")
+    valid_pages = int.from_bytes(data[12:14], "big")
+    return {"page_bytes": page_bytes, "candidate_blocks": candidate_blocks,
+            "valid_pages_per_block": valid_pages,
+            "matches_profile": (page_bytes, candidate_blocks, valid_pages) == (18352, 2224, 2112)}
+
+
+def probe_b47r(libusb, handle, endpoints, nand, module, ram_profile):
     if not any(slot["state"] == "reported" and slot["id_prefix"] == B47R_ID
                for slot in nand.get("slots", [])):
         raise OSError("The live NAND did not match the B47R profile")
@@ -398,7 +417,10 @@ def read_b47r_spare(libusb, handle, endpoints, nand, module):
     ram = bytes.fromhex(status["data_hex"])
     result["ram_status"] = {"csw": status["csw"], "response_prefix": ram[:8].hex(" ")}
     if status["csw"]["status"] == 0 and ram.startswith(bytes.fromhex("01 16 02 a5 d2")):
-        result["survey"] = b47r_spare_survey(libusb, handle, endpoints)
+        if ram_profile:
+            result["ram_geometry"] = b47r_ram_geometry(libusb, handle, endpoints)
+        else:
+            result["survey"] = b47r_spare_survey(libusb, handle, endpoints)
     return result
 
 
@@ -414,7 +436,7 @@ def wait_for_scsi_probe(port):
             time.sleep(0.1)
 
 
-def raw_usb_probe(port, module=None, b47r_module=None):
+def raw_usb_probe(port, module=None, b47r_module=None, b47r_ram_profile=False):
     usb, usb_id, sg = identify_port(port)
     scsi = (sg / "device").resolve(strict=True)
     disks = list(scsi.glob("block/*"))
@@ -485,8 +507,9 @@ def raw_usb_probe(port, module=None, b47r_module=None):
                     if module is not None:
                         result["nand"] = read_nand(libusb, handle, endpoints, rom_info, module)
                         if b47r_module is not None:
-                            result["b47r_spare"] = read_b47r_spare(
-                                libusb, handle, endpoints, result["nand"], b47r_module
+                            key = "b47r_profile" if b47r_ram_profile else "b47r_spare"
+                            result[key] = probe_b47r(
+                                libusb, handle, endpoints, result["nand"], b47r_module, b47r_ram_profile
                             )
                 elif module is not None:
                     raise OSError("The USB device did not return the chipYC2019 ROM signature")
@@ -508,18 +531,24 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--scsi-only", action="store_true", help="use the kernel SCSI driver")
     mode.add_argument("--nand-module", type=Path, help="read NAND IDs using a verified vendor RAM module")
-    parser.add_argument("--b47r-spare-survey", type=Path,
-                        help="sample raw B47R spare bytes with a verified RAM module")
+    b47r_modes = parser.add_mutually_exclusive_group()
+    b47r_modes.add_argument("--b47r-spare-survey", type=Path,
+                            help="sample raw B47R spare bytes with a verified RAM module")
+    b47r_modes.add_argument("--b47r-ram-profile", type=Path,
+                            help="read geometry from a verified B47R RAM module")
     args = parser.parse_args()
-    if args.b47r_spare_survey and not args.nand_module:
-        parser.error("--b47r-spare-survey requires --nand-module")
+    b47r_path = args.b47r_spare_survey or args.b47r_ram_profile
+    if b47r_path and not args.nand_module:
+        name = "--b47r-ram-profile" if args.b47r_ram_profile else "--b47r-spare-survey"
+        parser.error(f"{name} requires --nand-module")
     try:
         if args.scsi_only:
             result = probe(args.port)
         else:
             module = load_nand_module(args.nand_module) if args.nand_module else None
-            b47r_module = load_b47r_module(args.b47r_spare_survey) if args.b47r_spare_survey else None
-            result = raw_usb_probe(args.port, module, b47r_module)
+            b47r_module = load_b47r_module(b47r_path) if b47r_path else None
+            result = raw_usb_probe(args.port, module, b47r_module,
+                                   b47r_ram_profile=args.b47r_ram_profile is not None)
         print(json.dumps(result, indent=2))
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
