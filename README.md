@@ -69,3 +69,28 @@ identity and size. It uses exclusive direct I/O, writes a different pattern at
 each offset, flushes the writes and reads every byte back. On success it reports
 the sizes written and verified. A readback mismatch identifies the first
 mismatching byte. Partition and format the disk again after this test.
+
+## Inspect a factory USB trace
+
+`firstchip-trace.py` reads little-endian Linux usbmon captures (pcap link type
+220), including host captures during USB pass-through to a Windows VM. Supply the
+bus and address seen in the capture. Repeat `--address` for the same device if
+it re-enumerated.
+
+```sh
+python3 firstchip-trace.py --bus 3 --address 18 mptools-b47r-usb.pcap
+```
+
+The output is one JSON record per FirstChip Bulk-Only Transport command. It
+lists the requested and observed transfer lengths, the device status and the
+residue independently. It describes the addresses and lengths of `A2` RAM
+uploads, the block and page ranges of `A8` scan requests, and the target rows
+of `A7` NAND writes. These fields help distinguish test writes during scanning
+from writes after table allocation. The analyzer reads capture files only.
+
+In an observed FirstChip MpTools 2022-06-01 B47R session the software loaded
+`extmp_b47r.bin`, prepared three RAM locations, and then loaded
+`extscan_b47r.bin`. It made eight further RAM uploads before the first
+`A8` scan request. That request used flags `054c`, one block and 704 pages
+with no USB data phase. The B47R profile alone does not specify the contents
+of the RAM uploads or how the production tool builds the final NAND tables.
