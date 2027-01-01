@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Probe a USB drive using FirstChip ROM-mode identifiers on Linux."""
+import argparse
+import ctypes
+import fcntl
+import json
+import os
+import re
+import stat
+import struct
+from contextlib import contextmanager
+from pathlib import Path
+
+SG_IO = 0x2285
+SG_DXFER_NONE = -1
+SG_DXFER_FROM_DEV = -3
+EXPECTED_USB_ID = ("ffff", "1201")
+EXPECTED_MODEL = "USB2DISK"
+
+# MpTools 20200430 EntryAppIte.dll sends this data-in request and uses
+# the 1024-byte reply to select the controller type.
+CONTROLLER_QUERY = "f1 00 00 00 02 00 00 00 00 00 00 00 00 00 00 a0"
+
+
+class ScsiIo(ctypes.Structure):
+    """Linux sg_io_hdr_t ABI from <scsi/sg.h>."""
+
+    _fields_ = [
+        ("interface_id", ctypes.c_int),
+        ("dxfer_direction", ctypes.c_int),
+        ("cmd_len", ctypes.c_ubyte),
+        ("mx_sb_len", ctypes.c_ubyte),
+        ("iovec_count", ctypes.c_ushort),
+        ("dxfer_len", ctypes.c_uint),
+        ("dxferp", ctypes.c_void_p),
+        ("cmdp", ctypes.c_void_p),
+        ("sbp", ctypes.c_void_p),
+        ("timeout", ctypes.c_uint),
+        ("flags", ctypes.c_uint),
+        ("pack_id", ctypes.c_int),
+        ("usr_ptr", ctypes.c_void_p),
+        ("status", ctypes.c_ubyte),
+        ("masked_status", ctypes.c_ubyte),
+        ("msg_status", ctypes.c_ubyte),
+        ("sb_len_wr", ctypes.c_ubyte),
+        ("host_status", ctypes.c_ushort),
+        ("driver_status", ctypes.c_ushort),
+        ("resid", ctypes.c_int),
+        ("duration", ctypes.c_uint),
+        ("info", ctypes.c_uint),
+    ]
+
+
+def sysfs_text(path):
+    return path.read_text(encoding="ascii").strip()
+
+
+def identify_port(port):
+    if not re.fullmatch(r"[0-9]+-[0-9]+(?:\.[0-9]+)*", port):
+        raise ValueError(f"Invalid USB topology address: {port!r}")
+    usb_path = (Path("/sys/bus/usb/devices") / port).resolve(strict=True)
+    usb_id = tuple(sysfs_text(usb_path / field) for field in ("idVendor", "idProduct"))
+    if usb_id != EXPECTED_USB_ID:
+        raise ValueError(f"Port {port} contains {':'.join(usb_id)}")
+    instances = []
+    for entry in Path("/sys/class/scsi_generic").glob("sg[0-9]*"):
+        underlying = (entry / "device").resolve(strict=True)
+        if usb_path in underlying.parents and sysfs_text(underlying / "model") == EXPECTED_MODEL:
+            instances.append(entry)
+    if len(instances) != 1:
+        raise ValueError(f"Expected one {EXPECTED_MODEL} SCSI device on USB port {port}")
+    return usb_path, usb_id, instances[0]
+
+
+@contextmanager
+def open_target(port):
+    usb, usb_id, sg = identify_port(port)
+    device_number = sysfs_text(sg / "dev")
+    enumeration = sysfs_text(usb / "devnum")
+    device = Path("/dev") / sg.name
+    fd = os.open(device, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        mode = os.fstat(fd)
+        expected = f"{os.major(mode.st_rdev)}:{os.minor(mode.st_rdev)}"
+        if not stat.S_ISCHR(mode.st_mode) or device_number != expected:
+            raise OSError(f"{device} does not match the selected SCSI generic device")
+
+        def confirm():
+            current_usb, _, current_sg = identify_port(port)
+            if (current_sg != sg or sysfs_text(current_sg / "dev") != device_number
+                    or current_usb != usb or sysfs_text(current_usb / "devnum") != enumeration):
+                raise OSError("USB device changed during the probe")
+
+        yield fd, confirm, {"port": port, "usb_id": ":".join(usb_id), "device": str(device)}
+    finally:
+        os.close(fd)
+
+
+def scsi_query(fd, confirm, cdb_hex, size, timeout_ms=4000):
+    confirm()
+    cdb = bytes.fromhex(cdb_hex)
+    cdb_buf = ctypes.create_string_buffer(cdb, len(cdb))
+    sense_buf = ctypes.create_string_buffer(64)
+    data_buf = ctypes.create_string_buffer(max(1, size))
+    cmd = ScsiIo()
+    cmd.interface_id = ord("S")
+    cmd.dxfer_direction = SG_DXFER_FROM_DEV if size else SG_DXFER_NONE
+    cmd.cmd_len = len(cdb)
+    cmd.mx_sb_len = len(sense_buf)
+    cmd.dxfer_len = size
+    cmd.dxferp = ctypes.addressof(data_buf)
+    cmd.cmdp = ctypes.addressof(cdb_buf)
+    cmd.sbp = ctypes.addressof(sense_buf)
+    cmd.timeout = timeout_ms
+    fcntl.ioctl(fd, SG_IO, cmd)
+    confirm()
+    result = {
+        "status": cmd.status,
+        "host_status": cmd.host_status,
+        "driver_status": cmd.driver_status,
+        "sense_hex": sense_buf.raw[:cmd.sb_len_wr].hex(" "),
+    }
+    if cmd.status == 0 and cmd.host_status == 0 and cmd.driver_status == 0:
+        if not 0 <= cmd.resid <= size:
+            raise OSError(f"Unexpected transfer residue: {cmd.resid}")
+        result["data_hex"] = data_buf.raw[:size - cmd.resid].hex(" ")
+    return result
+
+
+def probe(port):
+    with open_target(port) as (fd, confirm, device):
+        queries = {
+            "inquiry": ("12 00 00 00 24 00", 36),
+            "test_unit_ready": ("00 00 00 00 00 00", 0),
+            "read_capacity": ("25 00 00 00 00 00 00 00 00 00", 8),
+            "firstchip_controller": (CONTROLLER_QUERY, 1024),
+        }
+        device["scsi"] = {
+            name: scsi_query(fd, confirm, cdb, size)
+            for name, (cdb, size) in queries.items()
+        }
+        return device
+
+
+def usb_library():
+    lib = ctypes.CDLL("libusb-1.0.so.0")
+    pointer = ctypes.c_void_p
+    functions = {
+        "init": (ctypes.c_int, ctypes.POINTER(pointer)),
+        "exit": (None, pointer),
+        "open_device_with_vid_pid": (pointer, pointer, ctypes.c_uint16, ctypes.c_uint16),
+        "close": (None, pointer),
+        "get_device": (pointer, pointer),
+        "get_bus_number": (ctypes.c_uint8, pointer),
+        "get_device_address": (ctypes.c_uint8, pointer),
+        "get_port_numbers": (ctypes.c_int, pointer, ctypes.POINTER(ctypes.c_ubyte), ctypes.c_int),
+        "set_auto_detach_kernel_driver": (ctypes.c_int, pointer, ctypes.c_int),
+        "claim_interface": (ctypes.c_int, pointer, ctypes.c_int),
+        "release_interface": (ctypes.c_int, pointer, ctypes.c_int),
+        "attach_kernel_driver": (ctypes.c_int, pointer, ctypes.c_int),
+        "clear_halt": (ctypes.c_int, pointer, ctypes.c_ubyte),
+        "bulk_transfer": (ctypes.c_int, pointer, ctypes.c_ubyte, pointer, ctypes.c_int,
+                          ctypes.POINTER(ctypes.c_int), ctypes.c_uint),
+        "error_name": (ctypes.c_char_p, ctypes.c_int),
+    }
+    for name, (result_type, *arguments) in functions.items():
+        function = getattr(lib, f"libusb_{name}")
+        function.restype = result_type
+        function.argtypes = arguments
+    return lib
+
+
+def usb_check(libusb, result, operation):
+    if result < 0:
+        details = libusb.libusb_error_name(result).decode("ascii", "replace")
+        raise OSError(f"{operation}: {details}")
+
+
+def bulk(libusb, handle, endpoint, data):
+    buffer = ctypes.create_string_buffer(data)
+    length = len(data) if isinstance(data, bytes) else data
+    transferred = ctypes.c_int()
+    status = libusb.libusb_bulk_transfer(
+        handle, endpoint, buffer, length, ctypes.byref(transferred), 2500
+    )
+    return status, buffer.raw[:transferred.value]
+
+
+def read_csw(data, tag):
+    if len(data) == 13 and data.startswith(b"USBS"):
+        _, reply_tag, residue, status = struct.unpack("<4sIIB", data)
+        if reply_tag == tag:
+            return {"status": status, "residue": residue}
+    return None
+
+def bot_read(libusb, handle, endpoints, tag, cdb_hex, size):
+    endpoint_in, endpoint_out = endpoints
+    cdb = bytes.fromhex(cdb_hex)
+    cbw = struct.pack("<4sIIBBB16s", b"USBC", tag, size, 0x80, 0, len(cdb), cdb)
+    status, sent = bulk(libusb, handle, endpoint_out, cbw)
+    usb_check(libusb, status, "send USB mass-storage command")
+    if len(sent) != len(cbw):
+        raise OSError("USB mass-storage command was truncated")
+    status, data = bulk(libusb, handle, endpoint_in, size)
+    if status == -9:  # LIBUSB_ERROR_PIPE, a stalled data endpoint.
+        usb_check(libusb, libusb.libusb_clear_halt(handle, endpoint_in), "clear data stall")
+    else:
+        usb_check(libusb, status, "read USB mass-storage data")
+    csw = read_csw(data, tag)
+    if csw:
+        data = b""
+    else:
+        status, reply = bulk(libusb, handle, endpoint_in, 13)
+        usb_check(libusb, status, "read USB mass-storage status")
+        csw = read_csw(reply, tag)
+        if csw is None:
+            raise OSError("Invalid USB mass-storage status")
+    return {"csw": csw, "data_hex": data.hex(" ")}
+
+
+def raw_usb_probe(port):
+    usb, usb_id, sg = identify_port(port)
+    scsi = (sg / "device").resolve(strict=True)
+    disks = list(scsi.glob("block/*"))
+    if (len(disks) != 1 or sysfs_text(disks[0] / "size") != "0"
+            or list((disks[0] / "holders").iterdir())):
+        raise OSError("The selected USB device must expose a zero-capacity disk")
+    interface = usb / f"{port}:1.0"
+    descriptor = tuple(sysfs_text(interface / field) for field in (
+        "bInterfaceNumber", "bInterfaceClass", "bInterfaceSubClass", "bInterfaceProtocol"
+    ))
+    if descriptor != ("00", "08", "06", "50"):
+        raise OSError(f"Unexpected mass-storage interface: {descriptor}")
+    endpoints = sorted(
+        (int(sysfs_text(ep / "bEndpointAddress"), 16)
+         for ep in interface.glob("ep_*") if sysfs_text(ep / "type") == "Bulk"),
+        reverse=True,
+    )
+    if len(endpoints) != 2 or not (endpoints[0] & 0x80) or endpoints[1] & 0x80:
+        raise OSError("Expected exactly one bulk endpoint in each direction")
+    if (interface / "driver").resolve().name != "usb-storage":
+        raise OSError("The selected USB interface must be bound to usb-storage")
+
+    libusb = usb_library()
+    context = ctypes.c_void_p()
+    usb_check(libusb, libusb.libusb_init(ctypes.byref(context)), "initialize libusb")
+    try:
+        handle = libusb.libusb_open_device_with_vid_pid(
+            context, int(usb_id[0], 16), int(usb_id[1], 16)
+        )
+        if not handle:
+            raise OSError("Cannot open the selected USB VID/PID through libusb")
+        try:
+            device = libusb.libusb_get_device(handle)
+            ports = (ctypes.c_ubyte * 7)()
+            count = libusb.libusb_get_port_numbers(device, ports, len(ports))
+            usb_check(libusb, count, "read USB topology")
+            location = f"{libusb.libusb_get_bus_number(device)}-" + ".".join(map(str, ports[:count]))
+            if location != port or int(sysfs_text(usb / "devnum")) != libusb.libusb_get_device_address(device):
+                raise OSError(f"libusb opened another device at {location}")
+            usb_check(libusb, libusb.libusb_set_auto_detach_kernel_driver(handle, 1),
+                      "enable scoped driver detach and reattach")
+            usb_check(libusb, libusb.libusb_claim_interface(handle, 0), "claim USB interface 0")
+            try:
+                inquiry = bot_read(libusb, handle, endpoints, 1, "12 00 00 00 24 00", 36)
+                data = bytes.fromhex(inquiry["data_hex"])
+                if inquiry["csw"]["status"] != 0 or data[16:32].rstrip(b"\x00 ") != EXPECTED_MODEL.encode():
+                    raise OSError("Direct USB inquiry did not identify NAND USB2DISK")
+                controller = bot_read(libusb, handle, endpoints, 2, CONTROLLER_QUERY, 1024)
+                result = {
+                    "port": port,
+                    "usb_id": ":".join(usb_id),
+                    "inquiry": inquiry,
+                    "firstchip_controller": {
+                        "csw": controller["csw"],
+                        "transferred_bytes": len(bytes.fromhex(controller["data_hex"])),
+                    },
+                }
+                controller_data = bytes.fromhex(controller["data_hex"])
+                if controller["csw"]["status"] == 0 and controller_data.startswith(b"chipYC2019\x00"):
+                    query = "f1 00 00 00 40 00 00 00 00 00 00 00 00 00 00 a0"
+                    result["controller_signature"] = "chipYC2019"
+                    result["mptools_code_family"] = "3532AB"
+                    rom_info = bot_read(libusb, handle, endpoints, 3, query, 64)
+                    result["rom_info"] = {
+                        "csw": rom_info["csw"],
+                        "transferred_bytes": len(bytes.fromhex(rom_info["data_hex"])),
+                    }
+                return result
+            finally:
+                usb_check(libusb, libusb.libusb_release_interface(handle, 0), "release USB interface 0")
+                if not (interface / "driver").is_symlink():
+                    usb_check(libusb, libusb.libusb_attach_kernel_driver(handle, 0), "reattach usb-storage")
+        finally:
+            libusb.libusb_close(handle)
+    finally:
+        libusb.libusb_exit(context)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", required=True, help="USB topology address, for example 3-2")
+    parser.add_argument("--scsi-only", action="store_true", help="use the kernel SCSI driver")
+    args = parser.parse_args()
+    try:
+        query = probe if args.scsi_only else raw_usb_probe
+        result = query(args.port)
+        print(json.dumps(result, indent=2))
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    main()
