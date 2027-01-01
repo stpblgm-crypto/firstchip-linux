@@ -323,6 +323,85 @@ def read_nand(libusb, handle, endpoints, rom_info, module):
     return result
 
 
+B47R_ID = "2c c3 08 32 ea 30"
+B47R_MODULE_SHA256 = "2c950cd8295d7946e2738b20eee1a172a87e7630d866862ae3cd2dd063ffae8c"
+B47R_CANDIDATE_BLOCKS = 2224
+B47R_ROW_STRIDE = 4096
+B47R_SPARE_COLUMN = 16384
+B47R_SPARE_PAGES = (0, 1)
+
+
+def load_b47r_module(path):
+    with path.open("rb") as source:
+        payload = source.read(8191)
+    if len(payload) != 8190 or hashlib.sha256(payload).hexdigest() != B47R_MODULE_SHA256:
+        raise ValueError("Use the FirstChip MpTools 2022-06-01 code/3532AB/extmp_b47r.bin module")
+    return payload
+
+
+def b47r_spare_command(block, page):
+    row = block * B47R_ROW_STRIDE + page
+    # MpTools raw NAND read, chip 0, x8 bus, B47R SLC opcode, 512-byte data phase.
+    return (bytes([0xf1]) + B47R_SPARE_COLUMN.to_bytes(2, "big") + bytes([0, 0x3b])
+            + (4).to_bytes(4, "big") + row.to_bytes(3, "big") + (512).to_bytes(2, "big")
+            + bytes([4, 0xa6])).hex(" ")
+
+
+def b47r_spare_survey(libusb, handle, endpoints):
+    non_ff_records = []
+    spare_bytes = bytearray()
+    result = {"candidate_blocks": B47R_CANDIDATE_BLOCKS,
+              "pages_per_block": list(B47R_SPARE_PAGES), "column": B47R_SPARE_COLUMN}
+    for block in range(B47R_CANDIDATE_BLOCKS):
+        block_bytes = []
+        for offset, page in enumerate(B47R_SPARE_PAGES):
+            tag = 0x100 + block * len(B47R_SPARE_PAGES) + offset
+            try:
+                reply = bot_read(libusb, handle, endpoints, tag, b47r_spare_command(block, page), 512)
+            except OSError as exc:
+                result["error"] = {"block": block, "page": page, "message": str(exc)}
+                break
+            data = bytes.fromhex(reply["data_hex"])
+            if reply["csw"]["status"] != 0 or len(data) != 512:
+                result["error"] = {"block": block, "page": page, "csw": reply["csw"],
+                                   "transferred_bytes": len(data)}
+                break
+            block_bytes.append(data[0])
+        if len(block_bytes) != len(B47R_SPARE_PAGES):
+            break
+        spare_bytes.extend(block_bytes)
+        if any(value != 0xff for value in block_bytes):
+            non_ff_records.append({"block": block, "spare_bytes": bytes(block_bytes).hex(" ")})
+    result["blocks_read"] = len(spare_bytes) // len(B47R_SPARE_PAGES)
+    result["non_ff_blocks"] = len(non_ff_records)
+    result["non_ff_records"] = non_ff_records
+    result["spare_byte_sha256"] = hashlib.sha256(spare_bytes).hexdigest()
+    return result
+
+
+def read_b47r_spare(libusb, handle, endpoints, nand, module):
+    if not any(slot["state"] == "reported" and slot["id_prefix"] == B47R_ID
+               for slot in nand.get("slots", [])):
+        raise OSError("The live NAND did not match the B47R profile")
+    query = "f1 00 00 00 40 00 00 00 00 00 00 00 00 00 00 a0"
+    rom = bot_read(libusb, handle, endpoints, 8, query, 64)
+    if rom["csw"]["status"] != 0:
+        raise OSError("Cannot read the controller state before B47R initialization")
+    cdb, payload = diagnostic_message(module, bytes.fromhex(rom["data_hex"]))
+    upload = upload_diagnostic(libusb, handle, endpoints, 9, cdb, payload)
+    result = {"upload_csw": upload}
+    if upload["status"] != 0:
+        return result
+
+    query = "f1 00 00 00 00 00 00 00 00 00 00 00 00 00 02 ab"
+    status = bot_read(libusb, handle, endpoints, 10, query, 64)
+    ram = bytes.fromhex(status["data_hex"])
+    result["ram_status"] = {"csw": status["csw"], "response_prefix": ram[:8].hex(" ")}
+    if status["csw"]["status"] == 0 and ram.startswith(bytes.fromhex("01 16 02 a5 d2")):
+        result["survey"] = b47r_spare_survey(libusb, handle, endpoints)
+    return result
+
+
 def wait_for_scsi_probe(port):
     deadline = time.monotonic() + 4
     while True:
@@ -335,7 +414,7 @@ def wait_for_scsi_probe(port):
             time.sleep(0.1)
 
 
-def raw_usb_probe(port, module=None):
+def raw_usb_probe(port, module=None, b47r_module=None):
     usb, usb_id, sg = identify_port(port)
     scsi = (sg / "device").resolve(strict=True)
     disks = list(scsi.glob("block/*"))
@@ -405,6 +484,10 @@ def raw_usb_probe(port, module=None):
                     }
                     if module is not None:
                         result["nand"] = read_nand(libusb, handle, endpoints, rom_info, module)
+                        if b47r_module is not None:
+                            result["b47r_spare"] = read_b47r_spare(
+                                libusb, handle, endpoints, result["nand"], b47r_module
+                            )
                 elif module is not None:
                     raise OSError("The USB device did not return the chipYC2019 ROM signature")
             finally:
@@ -425,13 +508,18 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--scsi-only", action="store_true", help="use the kernel SCSI driver")
     mode.add_argument("--nand-module", type=Path, help="read NAND IDs using a verified vendor RAM module")
+    parser.add_argument("--b47r-spare-survey", type=Path,
+                        help="sample raw B47R spare bytes with a verified RAM module")
     args = parser.parse_args()
+    if args.b47r_spare_survey and not args.nand_module:
+        parser.error("--b47r-spare-survey requires --nand-module")
     try:
         if args.scsi_only:
             result = probe(args.port)
         else:
             module = load_nand_module(args.nand_module) if args.nand_module else None
-            result = raw_usb_probe(args.port, module)
+            b47r_module = load_b47r_module(args.b47r_spare_survey) if args.b47r_spare_survey else None
+            result = raw_usb_probe(args.port, module, b47r_module)
         print(json.dumps(result, indent=2))
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
