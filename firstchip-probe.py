@@ -3,11 +3,13 @@
 import argparse
 import ctypes
 import fcntl
+import hashlib
 import json
 import os
 import re
 import stat
 import struct
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -218,7 +220,122 @@ def bot_read(libusb, handle, endpoints, tag, cdb_hex, size):
     return {"csw": csw, "data_hex": data.hex(" ")}
 
 
-def raw_usb_probe(port):
+NAND_MODULES = {
+    # FirstChip MpTools 2022-06-01 for chipYC2019 / 3532AB.
+    "40c024e8d86555e1bf3c3439b6baa8a43e71bd0184a252f83afefcc30ea3bb6e":
+        ("DieSor", bytes.fromhex("10 00 01 fe 01")),
+    "6f239dabb901cfdb220cf7921e3e9632d1c6f2727ea23cf5c5ce5feaee3097fa":
+        ("Read ID", bytes.fromhex("01 16 02 a5 d2")),
+}
+ROM_SIGNATURE = b"chipYC2019\x00"
+
+
+def load_nand_module(path):
+    with path.open("rb") as source:
+        payload = source.read(8191)
+    if len(payload) != 8190:
+        raise ValueError("The vendor module must be exactly 8190 bytes")
+    module = NAND_MODULES.get(hashlib.sha256(payload).hexdigest())
+    if module is None:
+        raise ValueError("Use the FirstChip MpTools 2022-06-01 3532AB DieSor or Read ID module")
+    return module, payload
+
+
+def diagnostic_message(module, rom):
+    if len(rom) != 64 or not rom.startswith(ROM_SIGNATURE):
+        raise ValueError("Missing or unexpected chipYC2019 ROM parameters")
+    seed = int.from_bytes(rom[16:18], "little") ^ 0x5678
+    state = seed
+    padded = bytearray()
+    for value in module:
+        mask = (state ^ (state >> 1)) & 0x3fff
+        state = (state >> 8) | (mask << 7)
+        padded.append(value ^ (mask & 0xff))
+    padded.extend(b"\xcc" * (-len(padded) % 512))
+    cdb = struct.pack(">BBxHHIHBxB", 0xf1, 2, 0, len(module), 0, seed, 0, 0xa2)
+    return cdb, bytes(padded)
+
+
+def upload_diagnostic(libusb, handle, endpoints, tag, cdb, payload):
+    endpoint_in, endpoint_out = endpoints
+    cbw = struct.pack("<4sIIBBB16s", b"USBC", tag, len(payload), 0, 0, len(cdb), cdb)
+    for data in (cbw, payload):
+        status, sent = bulk(libusb, handle, endpoint_out, data)
+        usb_check(libusb, status, "send the FirstChip RAM diagnostic")
+        if len(sent) != len(data):
+            raise OSError("Incomplete FirstChip diagnostic upload")
+    status, reply = bulk(libusb, handle, endpoint_in, 13)
+    usb_check(libusb, status, "read the FirstChip diagnostic upload status")
+    csw = read_csw(reply, tag)
+    if csw is None:
+        raise OSError("Unrecognized diagnostic status")
+    return csw
+
+
+def nand_slots(report):
+    if len(report) != 2048:
+        raise ValueError(f"Expected 2048 bytes of NAND information, got {len(report)}")
+    slots = []
+    for slot in range(4):
+        offset = 16 + 16 * slot
+        field = report[offset:offset + 8]
+        prefix = field[:6]
+        if len(set(prefix)) > 1:
+            state = "reported"
+        elif prefix[0] in (0x00, 0xff):
+            state = "empty"
+        else:
+            state = "uniform"
+        slots.append({"slot": slot, "state": state, "id_bytes": field.hex(" "),
+                      "id_prefix": prefix.hex(" ")})
+    return slots
+
+
+def read_nand(libusb, handle, endpoints, rom_info, module):
+    (profile, expected_prefix), payload = module
+    if rom_info["csw"]["status"] != 0:
+        raise OSError("Unable to read chipYC2019 ROM parameters")
+    cdb, data = diagnostic_message(payload, bytes.fromhex(rom_info["data_hex"]))
+    upload = upload_diagnostic(libusb, handle, endpoints, 4, cdb, data)
+    result = {"module": profile, "upload_csw": upload}
+    if upload["status"] == 1:
+        result["sense"] = bot_read(libusb, handle, endpoints, 5, "03 00 00 00 12 00", 18)
+        return result
+    if upload["status"] != 0:
+        return result
+
+    status_query = "f1 00 00 00 00 00 00 00 00 00 00 00 00 00 02 ab"
+    status = bot_read(libusb, handle, endpoints, 5, status_query, 64)
+    status_data = bytes.fromhex(status["data_hex"])
+    result["diagnostic_status"] = {
+        "csw": status["csw"],
+        "response_prefix": status_data[:8].hex(" "),
+    }
+    if status["csw"]["status"] != 0 or not status_data.startswith(expected_prefix):
+        return result
+
+    info_query = "f1 00 00 00 00 00 00 00 00 00 00 00 00 00 00 a1"
+    info = bot_read(libusb, handle, endpoints, 6, info_query, 2048)
+    report = bytes.fromhex(info["data_hex"])
+    result["flash_info"] = {"csw": info["csw"], "transferred_bytes": len(report)}
+    if info["csw"]["status"] == 0:
+        result["slots"] = nand_slots(report)
+    return result
+
+
+def wait_for_scsi_probe(port):
+    deadline = time.monotonic() + 4
+    while True:
+        try:
+            identify_port(port)
+            return
+        except (FileNotFoundError, ValueError) as exc:
+            if time.monotonic() >= deadline:
+                raise OSError(f"usb-storage did not recreate the SCSI device on port {port}") from exc
+            time.sleep(0.1)
+
+
+def raw_usb_probe(port, module=None):
     usb, usb_id, sg = identify_port(port)
     scsi = (sg / "device").resolve(strict=True)
     disks = list(scsi.glob("block/*"))
@@ -277,7 +394,7 @@ def raw_usb_probe(port):
                     },
                 }
                 controller_data = bytes.fromhex(controller["data_hex"])
-                if controller["csw"]["status"] == 0 and controller_data.startswith(b"chipYC2019\x00"):
+                if controller["csw"]["status"] == 0 and controller_data.startswith(ROM_SIGNATURE):
                     query = "f1 00 00 00 40 00 00 00 00 00 00 00 00 00 00 a0"
                     result["controller_signature"] = "chipYC2019"
                     result["mptools_code_family"] = "3532AB"
@@ -286,11 +403,16 @@ def raw_usb_probe(port):
                         "csw": rom_info["csw"],
                         "transferred_bytes": len(bytes.fromhex(rom_info["data_hex"])),
                     }
-                return result
+                    if module is not None:
+                        result["nand"] = read_nand(libusb, handle, endpoints, rom_info, module)
+                elif module is not None:
+                    raise OSError("The USB device did not return the chipYC2019 ROM signature")
             finally:
                 usb_check(libusb, libusb.libusb_release_interface(handle, 0), "release USB interface 0")
                 if not (interface / "driver").is_symlink():
                     usb_check(libusb, libusb.libusb_attach_kernel_driver(handle, 0), "reattach usb-storage")
+            wait_for_scsi_probe(port)
+            return result
         finally:
             libusb.libusb_close(handle)
     finally:
@@ -300,11 +422,16 @@ def raw_usb_probe(port):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", required=True, help="USB topology address, for example 3-2")
-    parser.add_argument("--scsi-only", action="store_true", help="use the kernel SCSI driver")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--scsi-only", action="store_true", help="use the kernel SCSI driver")
+    mode.add_argument("--nand-module", type=Path, help="read NAND IDs using a verified vendor RAM module")
     args = parser.parse_args()
     try:
-        query = probe if args.scsi_only else raw_usb_probe
-        result = query(args.port)
+        if args.scsi_only:
+            result = probe(args.port)
+        else:
+            module = load_nand_module(args.nand_module) if args.nand_module else None
+            result = raw_usb_probe(args.port, module)
         print(json.dumps(result, indent=2))
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
