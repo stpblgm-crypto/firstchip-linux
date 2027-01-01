@@ -115,3 +115,25 @@ also completed USB transfers for 820 `A7` writes. The capture then shows
 `A6` reads and `A5`/`B1` exchanges. MpTools reported error 6 and the
 device still exposed zero addressable bytes before the next attempt.
 This capture does not establish a successful table installation.
+
+## Successful factory run on the same device
+
+FirstChip MpTools 2024-02-21 (1.0.7.2) completed with Low-Level Format,
+Stability Priority and ECC 12. It reported Bin 3 and configured 30000 MiB.
+Linux identified the reinitialized device as `346d:5678` and reported
+31457280000 bytes after USB rebind and a device reset.
+
+The successful capture shows these operations in order.
+
+1. MpTools alternates the B47R `extmp` and `extscan` RAM modules with `A2`
+   parameter uploads and `A8` scan requests.
+2. It issues `A7` page writes and `A6` reads. The final capture segment
+   contains 1118 acknowledged `A7` operations with selector bytes 0, 1
+   and 2.
+3. It proceeds through `A4` and `A3` operations, loads
+   `code/3532AB/extcode_b47r.bin01`, then issues `AC` transfers and final
+   `A9` requests before the USB identity changes.
+
+The probe and trace analyzer cover read-only Linux operations. A native
+factory writer still needs the configuration generated for the device
+and a reproducible mapping-table construction step.
