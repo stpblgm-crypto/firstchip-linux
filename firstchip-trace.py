@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import struct
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -177,14 +178,120 @@ def firstchip_fields(cdb):
     return fields
 
 
+def acknowledged(record):
+    return (record.get('csw_status') == 0 and not record.get('urb_errors')
+            and record['observed'] == record['expected'])
+
+
+def b47r_audit(records):
+    setup = deque(maxlen=32)
+    first_scan = None
+    groups = defaultdict(dict)
+    repeated_rows = 0
+    incomplete_writes = 0
+    skipped_selector_zero = 0
+    for capture, record in records:
+        cdb = bytes.fromhex(record['cdb'])
+        if len(cdb) != 16 or cdb[0] != 0xf1:
+            continue
+        op = cdb[15]
+        if first_scan is None and acknowledged(record):
+            if op == 0xa2:
+                if record['observed'] == 8192:
+                    setup.clear()
+                setup.append({**firstchip_fields(cdb), 'transfer_bytes': record['observed']})
+            elif op == 0xa8:
+                first_scan = {
+                    'capture': capture, **firstchip_fields(cdb),
+                    'transfer_bytes': record['observed'], 'direction': record['direction'],
+                    'preceding_ram_uploads': list(setup),
+                }
+        if op != 0xa7:
+            continue
+        if not acknowledged(record):
+            incomplete_writes += 1
+            continue
+        if cdb[9] == 0:
+            skipped_selector_zero += 1
+        if cdb[9] not in (1, 2):
+            continue
+        row = int.from_bytes(cdb[1:5], 'big')
+        group, page = divmod(row, B47R_PAGES_PER_ERASE_ROW_GROUP)
+        pages = groups[cdb[8], group]
+        if page in pages:
+            repeated_rows += 1
+        header = record.get('b47r_table_header', {})
+        pages[page] = {
+            'selector': cdb[9], 'bytes': record['observed'],
+            'header_kind': header.get('header_kind'),
+            'row_reference': header.get('header_row_reference'),
+            'digest': record['data_sha256'],
+        }
+
+    layout_groups = defaultdict(list)
+    summaries = []
+    for (chip, group), pages in sorted(groups.items()):
+        base_row = group * B47R_PAGES_PER_ERASE_ROW_GROUP
+        layout = []
+        next_rows = 0
+        other_references = 0
+        for page, entry in sorted(pages.items()):
+            layout.append((page, entry['selector'], entry['bytes'], entry['header_kind']))
+            reference = entry['row_reference']
+            if reference is not None:
+                if page + 1 in pages and reference == base_row + page + 1:
+                    next_rows += 1
+                else:
+                    other_references += 1
+        summaries.append({
+            'chip': chip, 'erase_row_group': group,
+            'first_page': min(pages), 'last_page': max(pages), 'unique_pages': len(pages),
+            'selector_counts': dict(Counter(entry['selector'] for entry in pages.values())),
+            'payload_bytes': sum(entry['bytes'] for entry in pages.values()),
+            'next_page_references': next_rows, 'other_row_references': other_references,
+            'unrecognized_headers': sum(entry['header_kind'] is None for entry in pages.values()),
+        })
+        layout_groups[chip, tuple(layout)].append(group)
+
+    matching_layouts = []
+    for (chip, layout), row_groups in layout_groups.items():
+        if len(row_groups) < 2:
+            continue
+        equal_payloads = 0
+        for page, _, _, _ in layout:
+            hashes = {groups[chip, group][page]['digest'] for group in row_groups}
+            equal_payloads += len(hashes) == 1
+        matching_layouts.append({
+            'chip': chip, 'erase_row_groups': row_groups,
+            'layout_pages': len(layout), 'same_payload_pages': equal_payloads,
+            'different_payload_pages': len(layout) - equal_payloads,
+        })
+    return {
+        'first_acknowledged_scan': first_scan, 'table_row_groups': summaries,
+        'matching_table_layouts': matching_layouts,
+        'repeated_rows': repeated_rows, 'incomplete_a7_writes': incomplete_writes,
+        'selector_zero_writes': skipped_selector_zero,
+    }
+
+
+def capture_records(paths, bus, addresses, *, b47r_details):
+    for path in paths:
+        with path.open('rb') as stream:
+            for record in commands(stream, bus, addresses, b47r_details=b47r_details):
+                yield path.name, record
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('capture', nargs='+', type=Path)
     parser.add_argument('--bus', required=True, type=int, help='captured USB bus number')
     parser.add_argument('--address', required=True, action='append', type=int,
                         help='target USB address; repeat after re-enumeration')
-    parser.add_argument('--b47r-details', action='store_true',
-                        help='decode confirmed B47R scan replies and table-write headers')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--b47r-details', action='store_true',
+                      help='decode confirmed B47R scan replies and table-write headers')
+    mode.add_argument('--b47r-audit', action='store_true',
+                      help='summarize the observed scan prelude and compare B47R table layouts')
     args = parser.parse_args()
     if not 1 <= args.bus <= 65535 or not all(1 <= addr <= 127 for addr in args.address):
         parser.error('Provide valid USB bus and device addresses from the capture')
@@ -192,23 +299,25 @@ def main():
     if args.b47r_details:
         digest_operations.update((0xa3, 0xa4))
     try:
-        for path in args.capture:
-            with path.open('rb') as stream:
-                for record in commands(stream, args.bus, set(args.address),
-                                       b47r_details=args.b47r_details):
-                    cdb = bytes.fromhex(record.pop('cdb'))
-                    if len(cdb) == 16 and cdb[0] == 0xf1:
-                        if cdb[-1] not in digest_operations:
-                            record.pop('data_sha256')
-                        fields = firstchip_fields(cdb)
-                        if args.b47r_details and cdb[-1] in (0xa3, 0xa4, 0xa7):
-                            row = int.from_bytes(cdb[1:5], 'big')
-                            group, page = divmod(row, B47R_PAGES_PER_ERASE_ROW_GROUP)
-                            fields.update(row=row, erase_row_group=group, page_in_group=page)
-                            if cdb[-1] in (0xa3, 0xa4):
-                                fields.update(lun=cdb[7], chip=cdb[8],
-                                              operation='nand_read' if cdb[-1] == 0xa3 else 'nand_write')
-                        print(json.dumps({'capture': path.name, **record, **fields}))
+        records = capture_records(args.capture, args.bus, set(args.address),
+                                  b47r_details=args.b47r_details or args.b47r_audit)
+        if args.b47r_audit:
+            print(json.dumps(b47r_audit(records), indent=2))
+            return
+        for capture, record in records:
+            cdb = bytes.fromhex(record.pop('cdb'))
+            if len(cdb) == 16 and cdb[0] == 0xf1:
+                if cdb[-1] not in digest_operations:
+                    record.pop('data_sha256')
+                fields = firstchip_fields(cdb)
+                if args.b47r_details and cdb[-1] in (0xa3, 0xa4, 0xa7):
+                    row = int.from_bytes(cdb[1:5], 'big')
+                    group, page = divmod(row, B47R_PAGES_PER_ERASE_ROW_GROUP)
+                    fields.update(row=row, erase_row_group=group, page_in_group=page)
+                    if cdb[-1] in (0xa3, 0xa4):
+                        fields.update(lun=cdb[7], chip=cdb[8],
+                                      operation='nand_read' if cdb[-1] == 0xa3 else 'nand_write')
+                print(json.dumps({'capture': capture, **record, **fields}))
     except (OSError, ValueError) as exc:
         parser.exit(1, f'{exc}\n')
 

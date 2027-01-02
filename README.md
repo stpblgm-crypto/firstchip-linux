@@ -185,3 +185,27 @@ For capacity diagnostics, add `--continue-on-mismatch` to complete the
 read pass even after a content mismatch. It reports the first differing
 byte of each mismatching chunk and exits with failure if any chunk differs.
 Transport errors still end the run immediately.
+
+## Audit the factory scan prelude and table placement
+
+Pass the captures of a single run in chronological order. The audit reports
+only command metadata and table layout comparisons.
+
+```sh
+python3 firstchip-trace.py --bus 3 --address 18 --address 19 \
+  --b47r-audit scan-start.pcap scan-continuation.pcap
+```
+
+The first acknowledged `A8` in the successful 2024-02-21 ScanLevel2 capture
+used flags `45cd`, two blocks, 704 pages starting at page 0, and a 4096-byte
+data-in transfer. The preceding `A2` sequence shows an 8192-byte transfer
+with an 8190-byte declared length, followed by eight 512-byte parameter
+transfers. The audit includes each declared RAM address and length.
+
+Each of the two final table row groups had eight selector-1 pages and 549
+selector-2 pages. There were 177 explicit next-page references in each group.
+The groups shared the same page layout and transfer sizes. The payloads
+differed at all 557 corresponding pages, so the layout alone is insufficient
+to generate the second placement. This audit describes captured operations.
+A compatible factory initialization path and an encoder for the device's
+table data are needed for native provisioning.
