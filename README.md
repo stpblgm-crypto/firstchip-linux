@@ -157,3 +157,31 @@ On the B47R device above, full-disk write and readback first differed at
 byte 10051756041. The 9 GiB range starting at byte 1048576 passed write and
 readback, followed by a second successful full read of that range after
 a USB reset. A FAT32 partition was created for that tested range.
+
+## Inspect B47R scan data and table writes
+
+```sh
+python3 firstchip-trace.py --bus 3 --address 18 --address 19 \
+  --b47r-details mptools-b47r-usb.pcap
+```
+
+For complete B47R `A8` replies with flags `3246` or `3256`, the parser extracts
+2112 raw page values from five 1024-byte frames and checks the `DD` padding.
+These values retain their on-wire representation. The command's block offset
+is relative to the current scan window, whose configuration changes during
+the run.
+
+For `A7`, the parser reports the row group and page using the B47R profile's
+4096-row erase stride. It recognizes the observed selector 1 and 2 page header
+and reports the row reference in kind 2 headers. In the successful ScanLevel2
+capture, 1661 scan replies used the recognized layout. The 1114 selector 1 and
+2 writes occupied two row groups, 564 and 1588, with 557 pages each. Sixteen
+later `A4` writes matched `A3` readbacks by chip, LUN, row, length and
+payload digest. These are counts from this device's trace. The native
+factory workflow still needs a supported way to initialize the scan module
+and a verified encoder for the device's mapping tables.
+
+For capacity diagnostics, add `--continue-on-mismatch` to complete the
+read pass even after a content mismatch. It reports the first differing
+byte of each mismatching chunk and exits with failure if any chunk differs.
+Transport errors still end the run immediately.

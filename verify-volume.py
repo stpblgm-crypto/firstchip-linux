@@ -80,8 +80,9 @@ def open_disk(device, device_number, expected_bytes, write=True):
         raise
 
 
-def io_pass(fd, size, seed, confirm, write, *, start=0):
+def io_pass(fd, size, seed, confirm, write, *, start=0, continue_on_mismatch=False):
     phase = "write" if write else "read"
+    mismatching_chunk_bytes = 0
     next_report = max(CHUNK_BYTES, size // 10)
     with mmap.mmap(-1, CHUNK_BYTES) as window:
         for progress in range(0, size, CHUNK_BYTES):
@@ -100,14 +101,19 @@ def io_pass(fd, size, seed, confirm, write, *, start=0):
                 if not write and chunk != expected:
                     difference = next(i for i, (actual, wanted) in enumerate(zip(chunk, expected))
                                       if actual != wanted)
-                    raise OSError(f"Readback differs at byte {offset + difference}")
+                    message = f"Readback differs at byte {offset + difference}"
+                    if not continue_on_mismatch:
+                        raise OSError(message)
+                    print(f"{message} in chunk [{offset}, {offset + length})",
+                          file=sys.stderr, flush=True)
+                    mismatching_chunk_bytes += length
             if progress + length >= next_report or progress + length == size:
                 print(f"{phase} {progress + length}/{size} bytes", file=sys.stderr, flush=True)
                 next_report += max(CHUNK_BYTES, size // 10)
     if write:
         os.fsync(fd)
     confirm()
-    return size
+    return size - mismatching_chunk_bytes
 
 
 def main():
@@ -124,6 +130,8 @@ def main():
     parser.add_argument("--range", type=int, nargs=2, metavar=("START", "LENGTH"),
                         help="read-only range in bytes")
     parser.add_argument("--seed", help="32 hexadecimal digits for a reproducible test pattern")
+    parser.add_argument("--continue-on-mismatch", action="store_true",
+                        help="report all mismatching readback chunks before returning failure")
     args = parser.parse_args()
     if args.bytes <= 0 or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", args.usb_id.lower()):
         parser.error("Provide a positive capacity and the exact USB VID:PID")
@@ -147,15 +155,21 @@ def main():
             written = 0
             if not args.read_only:
                 written = io_pass(fd, size, seed, confirm, write=True, start=start)
-            verified = io_pass(fd, size, seed, confirm, write=False, start=start)
+            verified = io_pass(fd, size, seed, confirm, write=False, start=start,
+                               continue_on_mismatch=args.continue_on_mismatch)
         finally:
             os.close(fd)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
-    print(json.dumps({"device": str(args.device), "written_bytes": written,
-                      "verified_bytes": verified, "result": "pass",
-                      "start_byte": start, "seed": seed.hex()}, indent=2))
+    passed = verified == size
+    report = {"device": str(args.device), "written_bytes": written,
+              "verified_bytes": verified, "result": "pass" if passed else "mismatch",
+              "start_byte": start, "seed": seed.hex()}
+    if not passed:
+        report["mismatching_chunk_bytes"] = size - verified
+    print(json.dumps(report, indent=2))
+    return 0 if passed else 1
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())
