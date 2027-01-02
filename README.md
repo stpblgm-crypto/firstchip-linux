@@ -305,3 +305,13 @@ describe the observed byte count.
 In row `0x23401e`, table `24` also shared the inline data at offsets
 768 through 4095 and 4224 through 7807. Table `2c` uniquely matched the
 whole 7808-byte prefix among the two captured table types.
+
+### 19 GiB qualification on B47R
+
+The same drive passed a complete write and readback of 20401094656 bytes
+starting at byte 10737418240, with no mismatching ranges. After a USB reset,
+a second full read of the same pattern passed. The FAT32 partition spans
+those exact bytes. Its first sector is 20971520 and it covers 39845888
+512-byte sectors. A test file was written and read after remounting. The
+qualification used normal USB storage mode on this drive. Native B47R
+factory initialization and table programming remain unverified.
