@@ -243,3 +243,15 @@ are combined and the first differing byte is preserved. A mismatching chunk
 is excluded from the verified ranges in full. Any data mismatch still
 returns a nonzero exit status. Use a second read after a device reset to
 qualify a candidate partition.
+
+### Factory export search and 16 GiB qualification
+
+The 2024 executable names `MPInfo.dat`, `Read_MPInfo_0.bin`, and the two
+`scanresult_*.txt` outputs. A read-only scan of the retained guest's NTFS file
+records found none of those files, including entries marked deleted. The
+existing production log records the capacity and result of the run.
+
+Linux passed a complete write and readback of the range from byte 10737418240
+through byte 27917287423. A second full read after a USB reset also passed.
+The 16 GiB FAT32 partition spans those exact bytes. A file write and remount
+read verified the resulting filesystem.
