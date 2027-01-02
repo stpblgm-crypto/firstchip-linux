@@ -209,3 +209,15 @@ differed at all 557 corresponding pages, so the layout alone is insufficient
 to generate the second placement. This audit describes captured operations.
 A compatible factory initialization path and an encoder for the device's
 table data are needed for native provisioning.
+
+### Live Linux follow-up
+
+With the controller still in its normal USB storage mode (`346d:5678`), a
+single read-only `A3` request for a row observed in the stock verification
+phase returned Linux host status 3 and zero data bytes. The live test does
+not validate access to the factory programming state from Linux.
+
+The same drive passed a full write and readback of a 12 GiB window at byte
+offset 10737418240, followed by another full read after a USB reset. A
+12 GiB FAT32 partition was created for that verified window above the
+mismatch found in the earlier tests.
