@@ -322,8 +322,9 @@ The 2023-10-26 Beta Debug archive contains `extscan_b47r.bin`,
 `extmp_b47r.bin`, `extcode_b47r.bin`, and `extcode_b47r.bin01` under
 `code/3532AB/`. The diagnostic library references `MPInfo.dat` and
 `Debug/<port>/scanresult_{Normal,Reliable}.txt`. The archive itself contains
-no examples of those data files. Those names do not establish that a scan
-will automatically export them.
+no examples of those data files. In an isolated Windows guest,
+`FCMpTools_Log.exe` reached the Test Rack password prompt before any USB
+device was attached. No factory output files were generated.
 
 ```sh
 python3 firstchip-trace.py --bus 3 --address 18 --address 19 \
@@ -335,3 +336,15 @@ scan response that uses a recognized B47R layout. Each line contains its
 block offset, scan parameters and 2112 page values in hexadecimal. This
 is the Linux tool's capture format. The Windows diagnostic files use their
 own serialization.
+
+### 19.297 GiB qualification on B47R
+
+The same drive passed a full write and readback from byte 10737418240 to
+the end of the disk at byte 31457280000 (exclusive). The tested range was
+20719861760 bytes. The first 8 MiB and the last 304 MiB matched the same
+pattern again after a USB reset. A FAT32 partition named `FIRSTCHIP` spans
+the tested range, starting at sector 20971520 and covering 40468480 sectors
+of 512 bytes each. A file write and remount read verified the filesystem.
+
+A separate probe at 9.5 GiB returned data mismatches. The larger partition
+starts at the previously qualified 10 GiB boundary.
