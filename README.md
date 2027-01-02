@@ -276,3 +276,19 @@ the vendor's serialized `MPInfo.dat` file. No `MPInfo.dat` or
 `scanresult_*.txt` export was found in the filesystem of the stopped tooling
 guest after this session. Native initialization and table construction
 remain unverified.
+
+### Compare a table read to stock A7 payloads
+
+```sh
+python3 firstchip-trace.py --bus 3 --address 18 --address 19 \
+  --b47r-compare-table captured-tables/aa-2c-*.bin stock-scan-continuation.pcap
+```
+
+For the verified selector-2 A7 page layout, 512-byte transport records with
+length field `0080` and kind 1 carry 128 inline bytes starting at byte 20.
+The comparison concatenates those inline bytes and checks them against the
+beginning of the supplied AA read. In the successful stock capture, row
+`0x23401e` contained 61 inline records that exactly matched the first 7808
+bytes of the captured type-`2c` table. This verifies the packing of that
+data portion. The other records and the factory initialization still need
+independent validation before native programming.

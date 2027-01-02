@@ -14,6 +14,10 @@ B47R_FULL_SCAN_PAGES = 2112
 B47R_SCAN_REPLY_BYTES = 5120
 B47R_TABLE_RESPONSE_BYTES = 16384
 B47R_TABLE_TYPES = (0x24, 0x2c)
+B47R_TABLE_FRAME_BYTES = 512
+B47R_INLINE_BYTES = 128
+B47R_INLINE_OFFSET = 20
+B47R_PACKED_WRITE_SIZES = (29696, 40448)
 
 
 @dataclass
@@ -63,7 +67,7 @@ def packets(stream):
         yield packet
 
 
-def commands(stream, bus, addresses, *, b47r_details=False, b47r_tables=False):
+def commands(stream, bus, addresses, *, b47r_details=False, b47r_tables=False, b47r_inline=False):
     ongoing = {}
     time_us = 0
     for packet in packets(stream):
@@ -93,6 +97,8 @@ def commands(stream, bus, addresses, *, b47r_details=False, b47r_tables=False):
                 if (b47r_tables and flags == 0x80 and length == B47R_TABLE_RESPONSE_BYTES
                         and b47r_table_read(command_cdb)):
                     detail_size = length
+                if b47r_inline and b47r_packed_write(command_cdb, flags, length):
+                    detail_size = length
                 ongoing[address] = Command(
                     time_us, address, tag, command_cdb.hex(' '),
                     'in' if flags & 0x80 else 'out', length, detail_size=detail_size,
@@ -105,10 +111,16 @@ def commands(stream, bus, addresses, *, b47r_details=False, b47r_tables=False):
             if tag == cmd.tag and status <= 2:
                 record = cmd.json(time_us, {'csw_status': status, 'csw_residue': residue})
                 if status == 0 and not cmd.stalls and cmd.length == cmd.expected and cmd.detail:
-                    if b47r_tables and b47r_table_read(bytes.fromhex(cmd.cdb)):
+                    complete_cdb = bytes.fromhex(cmd.cdb)
+                    flags = 0x80 if cmd.direction == 'in' else 0
+                    if b47r_tables and b47r_table_read(complete_cdb):
                         record['b47r_table_payload'] = bytes(cmd.detail)
+                    elif b47r_inline and b47r_packed_write(complete_cdb, flags, cmd.expected):
+                        inline = b47r_inline_payload(cmd.detail)
+                        if inline:
+                            record['b47r_a7_inline'] = inline
                     elif b47r_details:
-                        record.update(b47r_reply_fields(bytes.fromhex(cmd.cdb), cmd.detail))
+                        record.update(b47r_reply_fields(complete_cdb, cmd.detail))
                 yield record
                 del ongoing[address]
                 continue
@@ -126,6 +138,23 @@ def commands(stream, bus, addresses, *, b47r_details=False, b47r_tables=False):
 def b47r_table_read(cdb):
     return (len(cdb) == 16 and cdb[0] == 0xf1 and cdb[1] in B47R_TABLE_TYPES
             and not any(cdb[2:15]) and cdb[15] == 0xaa)
+
+
+def b47r_packed_write(cdb, flags, length):
+    return (len(cdb) == 16 and cdb[0] == 0xf1 and cdb[9] == 2 and cdb[15] == 0xa7
+            and flags == 0 and length in B47R_PACKED_WRITE_SIZES)
+
+
+def b47r_inline_payload(payload):
+    if (len(payload) not in B47R_PACKED_WRITE_SIZES
+            or payload[:9] != bytes.fromhex('000000800000000001')):
+        return b''
+    inline = bytearray()
+    for start in range(0, len(payload), B47R_TABLE_FRAME_BYTES):
+        frame = payload[start:start + B47R_TABLE_FRAME_BYTES]
+        if frame[2:4] == b'\x00\x80' and frame[8] == 1:
+            inline.extend(frame[B47R_INLINE_OFFSET:B47R_INLINE_OFFSET + B47R_INLINE_BYTES])
+    return bytes(inline)
 
 
 def b47r_detail_size(cdb, flags, length):
@@ -326,11 +355,35 @@ def export_b47r_tables(records, directory):
     return list(by_table.values())
 
 
-def capture_records(paths, bus, addresses, *, b47r_details, b47r_tables=False):
+def compare_b47r_table(records, path):
+    with path.open('rb') as stream:
+        table = stream.read(B47R_TABLE_RESPONSE_BYTES + 1)
+    if len(table) != B47R_TABLE_RESPONSE_BYTES:
+        raise ValueError('Provide a 16384-byte B47R AA read payload')
+    matches = []
+    compared = 0
+    for capture, record in records:
+        inline = record.get('b47r_a7_inline')
+        if not inline:
+            continue
+        compared += 1
+        if table.startswith(inline):
+            cdb = bytes.fromhex(record['cdb'])
+            matches.append({
+                'capture': capture, 'row': int.from_bytes(cdb[1:5], 'big'),
+                'chip': cdb[8], 'packed_bytes': record['observed'],
+                'inline_records': len(inline) // B47R_INLINE_BYTES,
+                'matched_prefix_bytes': len(inline),
+            })
+    return {'table_sha256': hashlib.sha256(table).hexdigest(),
+            'compared_a7_payloads': compared, 'complete_inline_matches': matches}
+
+
+def capture_records(paths, bus, addresses, *, b47r_details, b47r_tables=False, b47r_inline=False):
     for path in paths:
         with path.open('rb') as stream:
             for record in commands(stream, bus, addresses, b47r_details=b47r_details,
-                                   b47r_tables=b47r_tables):
+                                   b47r_tables=b47r_tables, b47r_inline=b47r_inline):
                 yield path.name, record
 
 
@@ -347,6 +400,8 @@ def main():
                       help='summarize the observed scan prelude and compare B47R table layouts')
     mode.add_argument('--b47r-table-reads', type=Path, metavar='DIRECTORY',
                       help='export complete captured B47R AAh type 24/2c reads')
+    mode.add_argument('--b47r-compare-table', type=Path, metavar='AA_PAYLOAD',
+                      help='compare a captured table read to inline data in stock A7 writes')
     args = parser.parse_args()
     if not 1 <= args.bus <= 65535 or not all(1 <= addr <= 127 for addr in args.address):
         parser.error('Provide valid USB bus and device addresses from the capture')
@@ -356,7 +411,11 @@ def main():
     try:
         records = capture_records(args.capture, args.bus, set(args.address),
                                   b47r_details=args.b47r_details or args.b47r_audit,
-                                  b47r_tables=args.b47r_table_reads is not None)
+                                  b47r_tables=args.b47r_table_reads is not None,
+                                  b47r_inline=args.b47r_compare_table is not None)
+        if args.b47r_compare_table is not None:
+            print(json.dumps(compare_b47r_table(records, args.b47r_compare_table), indent=2))
+            return
         if args.b47r_table_reads is not None:
             print(json.dumps(export_b47r_tables(records, args.b47r_table_reads), indent=2))
             return
