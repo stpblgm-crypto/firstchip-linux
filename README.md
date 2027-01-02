@@ -292,3 +292,16 @@ beginning of the supplied AA read. In the successful stock capture, row
 bytes of the captured type-`2c` table. This verifies the packing of that
 data portion. The other records and the factory initialization still need
 independent validation before native programming.
+
+The comparison report separates the captured OUT byte count from the command
+status wrapper's residue. In the successful stock scan, all 740 compared
+packed writes reported status 0 and a residue equal to the advertised length,
+even though the same number of OUT bytes was present on the bus. The two
+lengths were 29696 bytes (2 writes) and 40448 bytes (738 writes). The four
+table reads similarly reported status 0 and a residue of 16384 with a complete
+16384 bytes of IN data. For these captured commands, the residue did not
+describe the observed byte count.
+
+In row `0x23401e`, table `24` also shared the inline data at offsets
+768 through 4095 and 4224 through 7807. Table `2c` uniquely matched the
+whole 7808-byte prefix among the two captured table types.

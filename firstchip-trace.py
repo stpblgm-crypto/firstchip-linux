@@ -361,12 +361,12 @@ def compare_b47r_table(records, path):
     if len(table) != B47R_TABLE_RESPONSE_BYTES:
         raise ValueError('Provide a 16384-byte B47R AA read payload')
     matches = []
-    compared = 0
+    transport = Counter()
     for capture, record in records:
         inline = record.get('b47r_a7_inline')
         if not inline:
             continue
-        compared += 1
+        transport[(record['expected'], record['observed'], record['csw_residue'])] += 1
         if table.startswith(inline):
             cdb = bytes.fromhex(record['cdb'])
             matches.append({
@@ -374,9 +374,18 @@ def compare_b47r_table(records, path):
                 'chip': cdb[8], 'packed_bytes': record['observed'],
                 'inline_records': len(inline) // B47R_INLINE_BYTES,
                 'matched_prefix_bytes': len(inline),
+                'csw_residue': record['csw_residue'],
             })
-    return {'table_sha256': hashlib.sha256(table).hexdigest(),
-            'compared_a7_payloads': compared, 'complete_inline_matches': matches}
+    return {
+        'table_sha256': hashlib.sha256(table).hexdigest(),
+        'compared_a7_payloads': sum(transport.values()),
+        'complete_inline_matches': matches,
+        'a7_transport': [
+            {'expected_bytes': expected, 'observed_bytes': observed,
+             'csw_residue': residue, 'writes': count}
+            for (expected, observed, residue), count in sorted(transport.items())
+        ],
+    }
 
 
 def capture_records(paths, bus, addresses, *, b47r_details, b47r_tables=False, b47r_inline=False):
