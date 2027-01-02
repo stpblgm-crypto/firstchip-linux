@@ -315,3 +315,23 @@ those exact bytes. Its first sector is 20971520 and it covers 39845888
 512-byte sectors. A test file was written and read after remounting. The
 qualification used normal USB storage mode on this drive. Native B47R
 factory initialization and table programming remain unverified.
+
+### Inspect the 2023 Beta Debug package and export captured scans
+
+The 2023-10-26 Beta Debug archive contains `extscan_b47r.bin`,
+`extmp_b47r.bin`, `extcode_b47r.bin`, and `extcode_b47r.bin01` under
+`code/3532AB/`. The diagnostic library references `MPInfo.dat` and
+`Debug/<port>/scanresult_{Normal,Reliable}.txt`. The archive itself contains
+no examples of those data files. Those names do not establish that a scan
+will automatically export them.
+
+```sh
+python3 firstchip-trace.py --bus 3 --address 18 --address 19 \
+  --b47r-scan-export stock-scan-continuation.pcap > b47r-scans.ndjson
+```
+
+The exporter emits one JSON line per complete, acknowledged A8 full-page
+scan response that uses a recognized B47R layout. Each line contains its
+block offset, scan parameters and 2112 page values in hexadecimal. This
+is the Linux tool's capture format. The Windows diagnostic files use their
+own serialization.

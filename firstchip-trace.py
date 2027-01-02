@@ -226,6 +226,22 @@ def acknowledged(record):
             and record['observed'] == record['expected'])
 
 
+def export_b47r_scans(records):
+    found = False
+    for capture, record in records:
+        reply = record.get('b47r_scan_reply', {})
+        if reply.get('page_value_bytes') != B47R_FULL_SCAN_PAGES or not acknowledged(record):
+            continue
+        cdb = bytes.fromhex(record['cdb'])
+        print(json.dumps({
+            'capture': capture, 'device_address': record['device_address'],
+            **firstchip_fields(cdb), **reply,
+        }))
+        found = True
+    if not found:
+        raise ValueError('No complete B47R A8 full-page scan replies were present in the capture')
+
+
 def b47r_audit(records):
     setup = deque(maxlen=32)
     first_scan = None
@@ -407,6 +423,8 @@ def main():
                       help='decode confirmed B47R scan replies and table-write headers')
     mode.add_argument('--b47r-audit', action='store_true',
                       help='summarize the observed scan prelude and compare B47R table layouts')
+    mode.add_argument('--b47r-scan-export', action='store_true',
+                      help='write one JSON line per complete captured B47R A8 scan reply')
     mode.add_argument('--b47r-table-reads', type=Path, metavar='DIRECTORY',
                       help='export complete captured B47R AAh type 24/2c reads')
     mode.add_argument('--b47r-compare-table', type=Path, metavar='AA_PAYLOAD',
@@ -419,9 +437,13 @@ def main():
         digest_operations.update((0xa3, 0xa4))
     try:
         records = capture_records(args.capture, args.bus, set(args.address),
-                                  b47r_details=args.b47r_details or args.b47r_audit,
+                                  b47r_details=(args.b47r_details or args.b47r_audit
+                                                or args.b47r_scan_export),
                                   b47r_tables=args.b47r_table_reads is not None,
                                   b47r_inline=args.b47r_compare_table is not None)
+        if args.b47r_scan_export:
+            export_b47r_scans(records)
+            return
         if args.b47r_compare_table is not None:
             print(json.dumps(compare_b47r_table(records, args.b47r_compare_table), indent=2))
             return
