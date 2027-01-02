@@ -255,3 +255,24 @@ Linux passed a complete write and readback of the range from byte 10737418240
 through byte 27917287423. A second full read after a USB reset also passed.
 The 16 GiB FAT32 partition spans those exact bytes. A file write and remount
 read verified the resulting filesystem.
+
+### Export captured B47R table reads
+
+```sh
+python3 firstchip-trace.py --bus 3 --address 19 \
+  --b47r-table-reads captured-tables mptools-normal-info.pcap
+```
+
+This reads the capture file and writes only complete, acknowledged 16384-byte
+B47R `AA` data-in replies of types `24` and `2c`. Repeated identical reads
+share a file named by type and SHA-256. The JSON manifest lists the length,
+digest and occurrence count for each payload.
+
+Refreshing the live B47R drive in MpTools 2024-02-21 produced two identical
+reads of each type. The type `2c` data contains the device's six-byte NAND ID.
+The capture shows `A2` initialization transfers before these reads. The
+captured payloads are table-read replies and have no verified equivalence to
+the vendor's serialized `MPInfo.dat` file. No `MPInfo.dat` or
+`scanresult_*.txt` export was found in the filesystem of the stopped tooling
+guest after this session. Native initialization and table construction
+remain unverified.

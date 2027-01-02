@@ -3,6 +3,7 @@
 import argparse
 import hashlib
 import json
+import os
 import struct
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
@@ -11,6 +12,8 @@ from pathlib import Path
 B47R_PAGES_PER_ERASE_ROW_GROUP = 4096
 B47R_FULL_SCAN_PAGES = 2112
 B47R_SCAN_REPLY_BYTES = 5120
+B47R_TABLE_RESPONSE_BYTES = 16384
+B47R_TABLE_TYPES = (0x24, 0x2c)
 
 
 @dataclass
@@ -60,7 +63,7 @@ def packets(stream):
         yield packet
 
 
-def commands(stream, bus, addresses, *, b47r_details=False):
+def commands(stream, bus, addresses, *, b47r_details=False, b47r_tables=False):
     ongoing = {}
     time_us = 0
     for packet in packets(stream):
@@ -86,10 +89,13 @@ def commands(stream, bus, addresses, *, b47r_details=False):
                 if cmd:
                     yield cmd.json(time_us)
                 command_cdb = cdb[:cdb_size]
+                detail_size = b47r_detail_size(command_cdb, flags, length) if b47r_details else 0
+                if (b47r_tables and flags == 0x80 and length == B47R_TABLE_RESPONSE_BYTES
+                        and b47r_table_read(command_cdb)):
+                    detail_size = length
                 ongoing[address] = Command(
                     time_us, address, tag, command_cdb.hex(' '),
-                    'in' if flags & 0x80 else 'out', length,
-                    detail_size=b47r_detail_size(command_cdb, flags, length) if b47r_details else 0,
+                    'in' if flags & 0x80 else 'out', length, detail_size=detail_size,
                 )
                 continue
         if cmd is None:
@@ -99,7 +105,10 @@ def commands(stream, bus, addresses, *, b47r_details=False):
             if tag == cmd.tag and status <= 2:
                 record = cmd.json(time_us, {'csw_status': status, 'csw_residue': residue})
                 if status == 0 and not cmd.stalls and cmd.length == cmd.expected and cmd.detail:
-                    record.update(b47r_reply_fields(bytes.fromhex(cmd.cdb), cmd.detail))
+                    if b47r_tables and b47r_table_read(bytes.fromhex(cmd.cdb)):
+                        record['b47r_table_payload'] = bytes(cmd.detail)
+                    elif b47r_details:
+                        record.update(b47r_reply_fields(bytes.fromhex(cmd.cdb), cmd.detail))
                 yield record
                 del ongoing[address]
                 continue
@@ -112,6 +121,11 @@ def commands(stream, bus, addresses, *, b47r_details=False):
                 cmd.stalls.append('capture clipped data')
     for cmd in ongoing.values():
         yield cmd.json(time_us)
+
+
+def b47r_table_read(cdb):
+    return (len(cdb) == 16 and cdb[0] == 0xf1 and cdb[1] in B47R_TABLE_TYPES
+            and not any(cdb[2:15]) and cdb[15] == 0xaa)
 
 
 def b47r_detail_size(cdb, flags, length):
@@ -274,10 +288,49 @@ def b47r_audit(records):
     }
 
 
-def capture_records(paths, bus, addresses, *, b47r_details):
+def export_b47r_tables(records, directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    by_table = {}
+    for capture, record in records:
+        payload = record.get('b47r_table_payload')
+        if payload is None or len(payload) != B47R_TABLE_RESPONSE_BYTES:
+            continue
+        table_type = bytes.fromhex(record['cdb'])[1]
+        digest = hashlib.sha256(payload).hexdigest()
+        key = (table_type, digest)
+        if key in by_table:
+            by_table[key]['reads'] += 1
+            continue
+        name = f'aa-{table_type:02x}-{digest}.bin'
+        path = directory / name
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_file() or path.stat().st_size != len(payload):
+                raise ValueError(f'Cannot verify existing export {path}')
+            if path.read_bytes() != payload:
+                raise ValueError(f'Existing export differs from the capture: {path}')
+        else:
+            try:
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(payload)
+            except OSError:
+                path.unlink(missing_ok=True)
+                raise
+        by_table[key] = {
+            'table_type': f'{table_type:02x}', 'file': name, 'bytes': len(payload),
+            'sha256': digest, 'capture': capture, 'reads': 1,
+        }
+    if not by_table:
+        raise ValueError('No complete B47R AAh table reads were present in the capture')
+    return list(by_table.values())
+
+
+def capture_records(paths, bus, addresses, *, b47r_details, b47r_tables=False):
     for path in paths:
         with path.open('rb') as stream:
-            for record in commands(stream, bus, addresses, b47r_details=b47r_details):
+            for record in commands(stream, bus, addresses, b47r_details=b47r_details,
+                                   b47r_tables=b47r_tables):
                 yield path.name, record
 
 
@@ -292,6 +345,8 @@ def main():
                       help='decode confirmed B47R scan replies and table-write headers')
     mode.add_argument('--b47r-audit', action='store_true',
                       help='summarize the observed scan prelude and compare B47R table layouts')
+    mode.add_argument('--b47r-table-reads', type=Path, metavar='DIRECTORY',
+                      help='export complete captured B47R AAh type 24/2c reads')
     args = parser.parse_args()
     if not 1 <= args.bus <= 65535 or not all(1 <= addr <= 127 for addr in args.address):
         parser.error('Provide valid USB bus and device addresses from the capture')
@@ -300,7 +355,11 @@ def main():
         digest_operations.update((0xa3, 0xa4))
     try:
         records = capture_records(args.capture, args.bus, set(args.address),
-                                  b47r_details=args.b47r_details or args.b47r_audit)
+                                  b47r_details=args.b47r_details or args.b47r_audit,
+                                  b47r_tables=args.b47r_table_reads is not None)
+        if args.b47r_table_reads is not None:
+            print(json.dumps(export_b47r_tables(records, args.b47r_table_reads), indent=2))
+            return
         if args.b47r_audit:
             print(json.dumps(b47r_audit(records), indent=2))
             return
