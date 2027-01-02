@@ -221,3 +221,25 @@ The same drive passed a full write and readback of a 12 GiB window at byte
 offset 10737418240, followed by another full read after a USB reset. A
 12 GiB FAT32 partition was created for that verified window above the
 mismatch found in the earlier tests.
+
+### Factory artifacts supplied with MpTools
+
+The retained stock installation's `Log.txt` records the successful ScanLevel2
+run and a 30000 MiB capacity with a runtime of 03:13:12. The 2022 package's
+`script/flowDefault.xml` orders pre-scan, scan, bitmap processing and table
+writing. Its `script/command.txt` describes `MPInfo` as production-data
+serialization. The 2024 x64 `EntryAppIte.dll` exposes a Windows command
+interface and binary archive serializers for `CFlashInfo4Serialize`. These
+artifacts identify the vendor workflow and serialization components. The
+B47R scan-parameter and table-data schemas, plus a supported factory
+initialization interface, are still needed for a native writer.
+
+### Use the readback range report
+
+With `--continue-on-mismatch`, a completed read pass reports
+`verified_ranges` and `mismatching_ranges` in JSON. Each interval includes its
+starting byte and excludes its ending byte. Adjacent mismatching read chunks
+are combined and the first differing byte is preserved. A mismatching chunk
+is excluded from the verified ranges in full. Any data mismatch still
+returns a nonzero exit status. Use a second read after a device reset to
+qualify a candidate partition.

@@ -80,7 +80,7 @@ def open_disk(device, device_number, expected_bytes, write=True):
         raise
 
 
-def io_pass(fd, size, seed, confirm, write, *, start=0, continue_on_mismatch=False):
+def io_pass(fd, size, seed, confirm, write, *, start=0, mismatches=None):
     phase = "write" if write else "read"
     mismatching_chunk_bytes = 0
     next_report = max(CHUNK_BYTES, size // 10)
@@ -102,11 +102,16 @@ def io_pass(fd, size, seed, confirm, write, *, start=0, continue_on_mismatch=Fal
                     difference = next(i for i, (actual, wanted) in enumerate(zip(chunk, expected))
                                       if actual != wanted)
                     message = f"Readback differs at byte {offset + difference}"
-                    if not continue_on_mismatch:
+                    if mismatches is None:
                         raise OSError(message)
                     print(f"{message} in chunk [{offset}, {offset + length})",
                           file=sys.stderr, flush=True)
                     mismatching_chunk_bytes += length
+                    if mismatches and mismatches[-1]["end_byte"] == offset:
+                        mismatches[-1]["end_byte"] = offset + length
+                    else:
+                        mismatches.append({"start_byte": offset, "end_byte": offset + length,
+                                           "first_difference_byte": offset + difference})
             if progress + length >= next_report or progress + length == size:
                 print(f"{phase} {progress + length}/{size} bytes", file=sys.stderr, flush=True)
                 next_report += max(CHUNK_BYTES, size // 10)
@@ -114,6 +119,20 @@ def io_pass(fd, size, seed, confirm, write, *, start=0, continue_on_mismatch=Fal
         os.fsync(fd)
     confirm()
     return size - mismatching_chunk_bytes
+
+
+def verified_ranges(start, length, mismatches):
+    verified = []
+    cursor = start
+    for mismatch in mismatches:
+        end = mismatch["start_byte"]
+        if cursor < end:
+            verified.append({"start_byte": cursor, "end_byte": end})
+        cursor = mismatch["end_byte"]
+    end = start + length
+    if cursor < end:
+        verified.append({"start_byte": cursor, "end_byte": end})
+    return verified
 
 
 def main():
@@ -131,7 +150,7 @@ def main():
                         help="read-only range in bytes")
     parser.add_argument("--seed", help="32 hexadecimal digits for a reproducible test pattern")
     parser.add_argument("--continue-on-mismatch", action="store_true",
-                        help="report all mismatching readback chunks before returning failure")
+                        help="report verified and mismatching byte ranges before returning status")
     args = parser.parse_args()
     if args.bytes <= 0 or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}", args.usb_id.lower()):
         parser.error("Provide a positive capacity and the exact USB VID:PID")
@@ -151,12 +170,13 @@ def main():
             raise ValueError(f"The range must align to {sector}-byte logical blocks")
         fd = open_disk(args.device, device_number, args.bytes, write=not args.read_only)
         print(f"seed {seed.hex()}, start {start}, length {size}", file=sys.stderr, flush=True)
+        mismatches = [] if args.continue_on_mismatch else None
         try:
             written = 0
             if not args.read_only:
                 written = io_pass(fd, size, seed, confirm, write=True, start=start)
             verified = io_pass(fd, size, seed, confirm, write=False, start=start,
-                               continue_on_mismatch=args.continue_on_mismatch)
+                               mismatches=mismatches)
         finally:
             os.close(fd)
     except (OSError, ValueError) as exc:
@@ -167,6 +187,9 @@ def main():
               "start_byte": start, "seed": seed.hex()}
     if not passed:
         report["mismatching_chunk_bytes"] = size - verified
+    if mismatches is not None:
+        report["mismatching_ranges"] = mismatches
+        report["verified_ranges"] = verified_ranges(start, size, mismatches)
     print(json.dumps(report, indent=2))
     return 0 if passed else 1
 
